@@ -15,7 +15,7 @@ from pptx.enum.text import PP_ALIGN
 from pptx.util import Emu, Inches, Pt
 
 FIG = Path("docs/figs")
-OUT = Path(r"C:\Users\tianc\Downloads\2025302132254-马天陈-综合实习汇报.pptx")
+OUT = Path(__file__).resolve().parents[1] / "docs" / "report.pptx"
 
 FONT = "Microsoft YaHei"
 INK = RGBColor(0x10, 0x18, 0x28)
@@ -28,7 +28,7 @@ LINE = RGBColor(0xDF, 0xE3, 0xE8)
 WHITE = RGBColor(0xFF, 0xFF, 0xFF)
 
 DECK = "大幅面遥感影像水体提取"
-FOOT = "马天陈 · 2025302132254 · 综合实习"
+FOOT = "（姓名） · （学号） · 综合实习"
 
 
 # ---------------------------------------------------------------- 基础组件
@@ -206,7 +206,7 @@ def build(path: Path = OUT) -> Path:
     tf3 = _tx(s, 1.2, 6.15, 11.0, 0.9)
     _p(tf3, True, "综合实习 · 基于深度学习与多模态大模型的遥感图像场景智能解译", 13,
        RGBColor(0x9A, 0xA3, 0xB2))
-    _p(tf3, False, "马天陈 · 2025302132254 · 2025 年 12 月 2 日", 15, WHITE, True, space_before=6)
+    _p(tf3, False, "（姓名） · （学号） · 2025 年 12 月 2 日", 15, WHITE, True, space_before=6)
     set_notes(s, (
         "开场 30 秒：我选了 GLH-water 这个大幅面水体数据集，因为它同时踩中‘大幅面’和‘多模态大模型’两个关键词。"
         "一句话结论：用 8 GB 笔记本显卡训出来的模型，整幅 IoU 0.5966；把推理块放大到 1024² 可以免费提到 0.6419。"

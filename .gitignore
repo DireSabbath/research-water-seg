@@ -9,3 +9,5 @@ remote/
 *.pt
 *.zip
 
+docs/*.pdf
+*.pptx
