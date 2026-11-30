@@ -1,0 +1,8 @@
+{
+  "venvPath": ".",
+  "venv": ".venv",
+  "pythonVersion": "3.11",
+  "extraPaths": ["."],
+  "include": ["src", "scripts", "smoke_test.py"],
+  "exclude": [".venv", "tmp", "runs", "data"]
+}

@@ -1,0 +1,38 @@
+/* 共享样式：A4 打印报告 */
+@page { size: A4; margin: 16mm 15mm 14mm; }
+* { box-sizing: border-box; }
+body {
+  font-family: "Microsoft YaHei", "SimSun", sans-serif;
+  font-size: 10.5pt; line-height: 1.65; color: #1a1a1a; margin: 0;
+}
+h1 { font-size: 19pt; text-align: center; margin: 0 0 2mm; letter-spacing: 1px; }
+.sub { text-align: center; color: #555; font-size: 10pt; margin-bottom: 6mm; }
+h2 { font-size: 13pt; margin: 7mm 0 2.5mm; padding-left: 3mm;
+     border-left: 4px solid #1f6feb; page-break-after: avoid; }
+h3 { font-size: 11pt; margin: 4.5mm 0 1.5mm; color: #14427d; page-break-after: avoid; }
+p { margin: 1.5mm 0; text-align: justify; }
+ul, ol { margin: 1.5mm 0 1.5mm 5mm; padding: 0; }
+li { margin: 0.8mm 0; }
+code { font-family: Consolas, "Courier New", monospace; font-size: 9.5pt;
+       background: #f0f2f5; padding: 0 1mm; border-radius: 2px; }
+pre { font-family: Consolas, "Courier New", monospace; font-size: 8.8pt;
+      line-height: 1.45; background: #f7f8fa; border: 1px solid #dde1e6;
+      border-left: 3px solid #1f6feb; border-radius: 3px;
+      padding: 2.5mm 3mm; margin: 2mm 0; white-space: pre; overflow: hidden;
+      page-break-inside: avoid; }
+pre.out { background: #fbfbf7; border-left-color: #7a8b99; }
+table { border-collapse: collapse; width: 100%; margin: 2.5mm 0; font-size: 9.5pt; }
+th, td { border: 1px solid #c9d1d9; padding: 1.3mm 2mm; }
+th { background: #eef3fb; font-weight: 600; }
+td.n { text-align: right; font-family: Consolas, monospace; }
+figure { margin: 3mm 0; page-break-inside: avoid; text-align: center; }
+figure img { width: 100%; border: 1px solid #e1e4e8; border-radius: 2px; }
+figcaption { font-size: 9pt; color: #444; margin-top: 1.5mm; }
+.note { background: #fdf7e3; border: 1px solid #f0e0b0; border-radius: 3px;
+        padding: 2.5mm 3mm; margin: 2.5mm 0; font-size: 9.8pt; page-break-inside: avoid; }
+.note b { color: #8a6100; }
+.sum { background: #eef6ee; border: 1px solid #cfe4cf; border-radius: 3px;
+       padding: 2.5mm 3mm; margin: 2.5mm 0; page-break-inside: avoid; }
+.sub-t { font-weight: 600; color: #14427d; }
+.pagebreak { page-break-before: always; }
+.center { text-align: center; }

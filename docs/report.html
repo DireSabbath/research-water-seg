@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>大幅面遥感影像水体语义分割 — 综合实习报告</title>
+<link rel="stylesheet" href="report.css">
+</head>
+<body>
+
+<h1>大幅面遥感影像场景语义分割</h1>
+<div class="sub">——基于 GLH-water 的水体提取与多模态零样本对照<br>
+马天陈 · 2025302132254 · 2026 年 11 月</div>
+
+<h2>1 任务与数据</h2>
+
+<h3>1.1 任务定义</h3>
+<p>在 0.3 m 分辨率的航空/卫星正射影像上做<strong>水体语义分割</strong>：输入一张 12800×12800 的 RGB 影像（1.64 亿像素），输出同尺寸的二值掩膜，水体像素为 1。难点不在类别数，而在三件事上：</p>
+<ul>
+<li><strong>幅面极大</strong>：单张 1.64 亿像素无法直接送入网络，必须切块训练、滑窗推理，并保证拼接无缝、无块状伪影。</li>
+<li><strong>类别极不均衡</strong>：水体占比从 0.4% 到 66% 不等，还有整张无水体的图。</li>
+<li><strong>边界要求高</strong>：岸线、码头、桥梁遮挡处的细长水体是主要误差来源，故除 IoU 外单独统计边界 IoU。</li>
+</ul>
+
+<h3>1.2 数据：GLH-water</h3>
+<p>官方划分训练 200 / 验证 25 / 测试 25，共 250 张 12800×12800 影像，约 409.6 亿像素级标注。本地实际结构为 <code>&lt;split&gt;/img/*.jpg</code>（uint8 RGB）与 <code>&lt;split&gt;/label/*.png</code>（单通道 0/255），合计 5.0 GB。</p>
+<table>
+<tr><th>子集</th><th>影像数</th><th>单张分辨率</th><th>磁盘</th><th>说明</th></tr>
+<tr><td>train</td><td class="n">200</td><td class="n">12800×12800</td><td class="n">4.1 GB</td><td>训练</td></tr>
+<tr><td>val</td><td class="n">25</td><td class="n">12800×12800</td><td class="n">424 MB</td><td>训练中监控、选阈值</td></tr>
+<tr><td>test</td><td class="n">25</td><td class="n">12800×12800</td><td class="n">458 MB</td><td>最终评测；<strong>202、204、22、68 四张标签全为 0</strong></td></tr>
+</table>
+<p>抽查：训练影像水体占比中位数约 13.7%，单张从 0.43% 到 65.7%；512² 切块中含水的块占 23.4%。测试集那 4 张全零标签是"纯陆地"困难负样本，单独统计其误检面积。</p>
+
+<h2>2 方法</h2>
+
+<h3>2.1 总体流程</h3>
+<pre>原图 12800² ──切块 512²──► 56 667 训练块 ──训练──► UNet(base32)
+                                                     │
+测试图 12800² ──滑窗 512²/stride 256(+TTA)──► 概率图 ──阈值/去碎块──► 整幅掩膜 ──► 指标</pre>
+<p>推理时按行带推进：把每块概率累加到整幅浮点缓冲、再除以覆盖次数，因此不需要把所有窗口同时放进显存，12800² 整幅可在 8 GB 显存上完成。最终推荐把推理块改为 <b>1024² / stride 512</b>（见 3.7.8），流程不变，UNet 与 SegFormer 均受益。</p>
+
+<h3>2.2 切块与负样本</h3>
+<table>
+<tr><th>集合</th><th>来源</th><th>块数</th><th>切块参数</th><th>负块保留</th></tr>
+<tr><td>train</td><td>200 张</td><td class="n">56 667</td><td>512², stride 512</td><td class="n">25%</td></tr>
+<tr><td>val</td><td>25 张</td><td class="n">7 779</td><td>512², stride 512</td><td class="n">30%</td></tr>
+</table>
+<p>纯背景块只保留 25%，否则网络只学会"到处是水"；验证集保留 30% 负块以便监控误检。</p>
+
+<h3>2.3 模型</h3>
+<p>主模型为 <strong>UNet</strong>：4 层编码-解码、base=32 通道、每级两个 3×3 卷积、参数量 5.1 M，归一化用 GroupNorm 而非 BatchNorm（batch size 仅 8，BN 的运行统计在推理时会失配）。没有用 ImageNet 预训练骨干，原因是 0.3 m 航拍影像与自然图像域差异大，同类工作的增益主要来自数据规模；而 ResNet-50 级骨干使单 epoch 训练时间涨到 2.5 h 以上（实测：42.0 M 的 DeepLabV3-ResNet50 跑 36 min 仍未完成首个 epoch），在单卡 8 GB 的预算内不划算。</p>
+
+<h3>2.4 损失与优化</h3>
+<p>损失 = <code>BCEWithLogits + soft Dice</code>（Dice 直接优化重叠度，缓解前景稀疏）；AdamW（wd 0.01）+ OneCycleLR；混合精度 fp16；batch size 8；输入 512²。</p>
+<p>训练分两段：先 3 个 epoch（lr 3e-4）得到可用权重，再以热启动续训 6 个 epoch（lr 2e-4）。这样做是因为单 epoch 墙钟时间随磁盘缓存失效在 32–76 min 间波动，两段式能在中途改计划而不必从头再来。</p>
+
+<h3>2.5 滑窗整幅推理与 TTA</h3>
+<p>测试用 tile 512、stride 256（50% 重叠），重叠区域概率平均；TTA 为水平/垂直翻转 4 向平均，不改变分辨率。<strong>实测 TTA 只带来 +0.002 IoU（0.5966 → 0.5986），却要 4 倍推理时间</strong>，因此下表主结果取无 TTA 版本，TTA 作为消融行保留。</p>
+
+<h3>2.6 评价指标</h3>
+<table>
+<tr><th>指标</th><th>含义</th></tr>
+<tr><td>IoU / Dice</td><td>水体类交并比 / Dice 系数（整幅像素累计）</td></tr>
+<tr><td>Precision / Recall</td><td>水体类查准 / 查全</td></tr>
+<tr><td>mF1</td><td>水体与背景两类 F1 均值，对"整幅漏检"比 IoU 稳健</td></tr>
+<tr><td>BIoU</td><td>边界 IoU：真值与预测的边界带（膨胀 5 像素）之间的 IoU，衡量岸线精度</td></tr>
+</table>
+<p>空真值图按惯例处理：预测也为空记 IoU=1，否则记 0；同时单独报告这些图的误检面积，避免均值含糊。</p>
+
+<h2>3 实验结果</h2>
+
+<h3>3.1 训练过程</h3>
+<figure><img src="figs/fig_curve.png" alt="训练曲线">
+<figcaption>图 1　两段式训练：左为训练损失，右为每轮验证集 IoU（第一段 3 epoch，热启动后第二段 6 epoch）</figcaption></figure>
+<table>
+<tr><th>阶段</th><th>epoch</th><th>训练损失</th><th>验证 IoU</th><th>Dice</th><th>mF1</th><th>BIoU</th><th>耗时</th></tr>
+<tr><td>第一段</td><td class="n">1</td><td class="n">0.888</td><td class="n">0.3029</td><td class="n">0.4650</td><td class="n">0.6802</td><td class="n">0.2992</td><td class="n">48 min</td></tr>
+<tr><td>第一段</td><td class="n">2</td><td class="n">0.793</td><td class="n">0.3604</td><td class="n">0.5298</td><td class="n">0.7237</td><td class="n">0.3542</td><td class="n">58 min</td></tr>
+<tr><td>第一段（最佳）</td><td class="n">3</td><td class="n">0.770</td><td class="n">0.4497</td><td class="n">0.6204</td><td class="n">0.7842</td><td class="n">0.4461</td><td class="n">76 min</td></tr>
+<tr><td>第二段（热启动）</td><td class="n">1</td><td class="n">0.682</td><td class="n">0.4304</td><td class="n">0.6018</td><td class="n">0.7737</td><td class="n">0.4280</td><td class="n">49 min</td></tr>
+<tr><td>第二段</td><td class="n">2</td><td class="n">0.723</td><td class="n">0.4552</td><td class="n">0.6256</td><td class="n">0.7860</td><td class="n">0.4522</td><td class="n">44 min</td></tr>
+<tr><td>第二段</td><td class="n">3</td><td class="n">0.692</td><td class="n">0.5550</td><td class="n">0.7138</td><td class="n">0.8402</td><td class="n">0.5471</td><td class="n">32 min</td></tr>
+<tr><td>第二段</td><td class="n">4</td><td class="n">0.636</td><td class="n">0.4058</td><td class="n">0.5773</td><td class="n">0.7546</td><td class="n">0.4027</td><td class="n">32 min</td></tr>
+<tr><td><strong>第二段（最佳）</strong></td><td class="n">5</td><td class="n">0.404</td><td class="n"><strong>0.6343</strong></td><td class="n">0.7762</td><td class="n">0.8777</td><td class="n">0.6319</td><td class="n">32 min</td></tr>
+<tr><td>第二段（收尾）</td><td class="n">6</td><td class="n">0.326</td><td class="n">0.6012</td><td class="n">0.7509</td><td class="n">0.8622</td><td class="n">0.5980</td><td class="n">32 min</td></tr>
+</table>
+<p>验证 IoU 从 0.30 升到 <strong>0.6343</strong>。epoch 4 的回落出现在 OneCycle 学习率峰值附近，属正常波动；epoch 6 略降说明已接近该配置上限。9 个 epoch 累计训练约 6.5 h。</p>
+
+<h3>3.2 整幅测试结果</h3>
+<figure><img src="figs/fig_full.png" alt="整幅推理">
+<figcaption>图 2　156.jpg 整幅滑窗推理：左原图、中真值、右误差叠加（绿=正确 红=误检 蓝=漏检，整幅 IoU 0.964）</figcaption></figure>
+<p>测试集 25 张整幅影像（tile 512 / stride 256 / thresh 0.5 / 无 TTA）：</p>
+<table>
+<tr><th>口径</th><th>IoU</th><th>Dice</th><th>Precision</th><th>Recall</th><th>mF1</th><th>BIoU</th></tr>
+<tr><td>全 25 张</td><td class="n"><strong>0.5966</strong></td><td class="n">0.6750</td><td class="n">0.7370</td><td class="n">0.6564</td><td class="n">0.8143</td><td class="n">0.5962</td></tr>
+<tr><td>含水体的 21 张（均值）</td><td class="n"><strong>0.7103</strong></td><td class="n">0.8036</td><td class="n">0.8774</td><td class="n">0.7814</td><td class="n">0.8856</td><td class="n">0.7097</td></tr>
+<tr><td>含水体的 21 张（中位数）</td><td class="n">0.7823</td><td class="n">—</td><td class="n">—</td><td class="n">—</td><td class="n">—</td><td class="n">—</td></tr>
+<tr><td>加 4 向 TTA（全 25 张）</td><td class="n">0.5986</td><td class="n">0.6767</td><td class="n">0.7405</td><td class="n">0.6564</td><td class="n">0.8151</td><td class="n">0.5982</td></tr>
+</table>
+<p>单张最好的是 156（0.9643，港口）、180（0.9540，海岸）、52（0.9498）、06（0.9496）；最差的是 122（0.1248）、232（0.2280）、119（0.4160），全部是偏黄/偏浅的水体或极细河道。整幅 BIoU 与 IoU 几乎相等（0.5962 vs 0.5966），说明误差主要来自<strong>整块漏检/误检</strong>而非岸线抖动。</p>
+
+<h3>3.3 阈值与最小连通面积的消融</h3>
+<p>整幅重跑推理约 2 min/张，因此阈值与去碎块实验在已保存的概率图上离线做（15 组组合，25 张全部重算）：</p>
+<table>
+<tr><th>阈值</th><th>最小面积</th><th>全 25 张 IoU</th><th>含水 21 张 IoU</th><th>空图判对率</th></tr>
+<tr><td class="n">0.30</td><td class="n">0</td><td class="n">0.6057</td><td class="n">0.7210</td><td class="n">0/4</td></tr>
+<tr><td class="n">0.30</td><td class="n">5 000</td><td class="n"><strong>0.6075</strong></td><td class="n"><strong>0.7232</strong></td><td class="n">0/4</td></tr>
+<tr><td class="n">0.40</td><td class="n">0</td><td class="n">0.6037</td><td class="n">0.7187</td><td class="n">0/4</td></tr>
+<tr><td class="n">0.40</td><td class="n">5 000</td><td class="n">0.6047</td><td class="n">0.7199</td><td class="n">0/4</td></tr>
+<tr><td class="n">0.50</td><td class="n">0</td><td class="n">0.5965</td><td class="n">0.7101</td><td class="n">0/4</td></tr>
+<tr><td class="n">0.50</td><td class="n">5 000</td><td class="n">0.5967</td><td class="n">0.7104</td><td class="n">0/4</td></tr>
+<tr><td class="n">0.60</td><td class="n">5 000</td><td class="n">0.5849</td><td class="n">0.6963</td><td class="n">0/4</td></tr>
+<tr><td class="n">0.70</td><td class="n">5 000</td><td class="n">0.6101</td><td class="n">0.6787</td><td class="n"><strong>1/4</strong></td></tr>
+</table>
+<p>三点结论：①把阈值从 0.5 降到 0.3 能拿到 +0.009 的全图 IoU，代价是查准下降、细河道的召回被小幅拉高；②最小面积 5000 像素（约 450 m²）几乎没有影响，说明假阳性是<strong>成片</strong>的而不是碎点；③只有"阈值 0.7 + 去掉 5000 px 以下"这一组能救回 4 张空图中的 1 张（68.jpg 原本只有 0.02% 误检），但同时把含水 21 张的 IoU 从 0.710 压到 0.679。也就是说<strong>后处理无法修好空图误检</strong>，问题在模型本身。</p>
+
+<h3>3.4 与多模态大模型零样本对照</h3>
+<p>为回答"多模态大模型能否零样本顶替有监督分割"，用 <strong>CLIP ViT-B/32</strong> 做免训练对照：在 40 个 512² 验证块上以 224² 窗口、stride 112 滑窗，用 4 条水体提示词（河流/湖泊/洪泛/开阔水面）与 8 条陆地提示词（城市/农田/森林/裸土/道路桥/草地/山坡/停车场）做 zero-shot 分类，水体概率取水体提示词概率之和，重叠平均后与真值比较。</p>
+<table>
+<tr><th>CLIP 阈值</th><th>IoU</th><th>Precision</th><th>Recall</th><th>mF1</th></tr>
+<tr><td class="n">0.50</td><td class="n">0.0487</td><td class="n">0.0530</td><td class="n">0.3724</td><td class="n">0.0928</td></tr>
+<tr><td class="n">0.60</td><td class="n">0.0919</td><td class="n">0.1096</td><td class="n">0.3622</td><td class="n">0.1683</td></tr>
+<tr><td class="n"><strong>0.70</strong></td><td class="n"><strong>0.1673</strong></td><td class="n">0.2590</td><td class="n">0.3209</td><td class="n">0.2866</td></tr>
+<tr><td class="n">0.75</td><td class="n">0.0000</td><td class="n">0.0000</td><td class="n">0.0000</td><td class="n">0.0000</td></tr>
+</table>
+<p><strong>零样本 CLIP 最好只有 IoU 0.167</strong>，约为有监督主模型（块级验证 0.634）的四分之一；阈值抬到 0.75 就完全不出结果，说明其概率分布极集中、几乎没有决策余量。原因：①粒度不匹配——CLIP 的判断单元是 224² 窗口（约 67 m），窗口内混有陆地时概率被平均掉；②颜色混淆——含泥沙的黄色水体与裸土、阴影水面与建筑阴影在低分辨率嵌入空间里接近；③无边界概念——对细河道（宽度小于窗口）没有分辨力，recall 卡在 0.37 也说明大量水体"没被看见"。</p>
+
+<h3>3.4.1 SAM2 提示式分割：能描边，不能定位</h3>
+<p>CLIP 只回答"这个窗口是不是水"，不输出掩膜，所以再补一个 <strong>SAM2.1-hiera-tiny</strong> 实验，把"描边"和"定位"分开考察。同一批 12 个含水验证块上用了两种提示来源：</p>
+<ul>
+<li><strong>oracle 点提示</strong>：取真值中每个水体连通域的质心作为正提示点（最多 4 个），即人类会点的位置，代表性能<strong>上界</strong>；</li>
+<li><strong>网格提示 + CLIP 判别</strong>（全零样本）：块内铺 6×6 网格点各自出掩膜，丢弃置信度 &lt;0.5、面积 &lt;200 px 或 &gt;70% 块的掩膜，再把每个掩膜区域抠出来（背景填灰 128）交给 CLIP 判水体，概率 &gt;0.6 的掩膜取并集。</li>
+</ul>
+<table>
+<tr><th>方案</th><th>提示来源</th><th>块数</th><th>IoU</th><th>Precision</th><th>Recall</th><th>mF1</th></tr>
+<tr><td>SAM2（oracle 点）</td><td>真值质心，<em>上界</em></td><td class="n">12</td><td class="n"><strong>0.7734</strong></td><td class="n">0.8067</td><td class="n">0.9493</td><td class="n">0.9127</td></tr>
+<tr><td>SAM2 + CLIP（网格）</td><td>网格点 + 文本</td><td class="n">12</td><td class="n">0.1610</td><td class="n">0.2292</td><td class="n">0.3512</td><td class="n">0.4750</td></tr>
+<tr><td>CLIP 窗口分类</td><td>文本</td><td class="n">40</td><td class="n">0.1673</td><td class="n">0.2590</td><td class="n">0.3209</td><td class="n">0.2866</td></tr>
+<tr><td>有监督 UNet（参照）</td><td>无</td><td class="n">21 图</td><td class="n">0.7103</td><td class="n">0.8774</td><td class="n">0.7814</td><td class="n">0.8856</td></tr>
+</table>
+<p>两组 SAM2 结果的落差（0.773 → 0.161）把问题定位得很清楚：<strong>SAM2 的描边质量本身接近有监督模型，瓶颈完全在"哪里是水"</strong>。给了准点，它一条岸线都不漏（recall 0.949）；自己找点，CLIP 的窗口级判断又把大块陆地当成水面（个别块预测 88%–91% 水体而真值只有 23%–31%），并集越并越大，precision 掉到 0.23。这与 3.4 的 CLIP 结论一致：判别粒度上不去，描边再好也没用。</p>
+<p>因此多模态大模型在本任务的合理定位是<strong>半自动标注与后处理精修</strong>——人工点几个正/负点由 SAM2 出掩膜（有效样本从"逐像素画"降到"点一下"），提示点由有监督模型的粗结果自动生成；而不是取代有监督分割器。对 GLH-water 这类只有 250 张标注的遥感数据集，这是把标注量放大的现实路径。注意三组实验分别在 12 / 12 / 40 个块上做，只比较相对水平，不能与 3.2 的整幅口径相减。</p>
+
+<h3>3.5 样例与误差可视化</h3>
+<figure><img src="figs/fig_samples.png" alt="样例对比">
+<figcaption>图 3　局部对比：上=港口（IoU 0.938）、中=海岸线（0.914）、下=干涸河床（0.000，整幅漏检）</figcaption></figure>
+<p>三行分别为港口（IoU 0.938）、海岸线（0.914）、干涸河床（0.000）。绿=正确、红=误检、蓝=漏检。港口行能看到码头栈桥被整体判为陆地、岸边游艇被漏掉；河床行虽然水体呈浅黄色、边界清晰，模型仍几乎全判为陆地。</p>
+
+<h3>3.6 改进尝试：提高负样本比例 + 颜色抖动（未达预期）</h3>
+<p>4.1 归因于"负样本不足 + 域偏移"，于是做了一次对照实验：把纯背景块保留率从 25% 提到 <strong>50%</strong>（训练块 56 667 → <strong>79 542</strong>，其中含水 33 950），并加入光度抖动（亮度/对比度/饱和度各随机 ±0.2），从基线权重热启动再训 3 轮（lr 2e-4，其余超参不变）。</p>
+<table>
+<tr><th>配置</th><th>训练块</th><th>验证块 IoU</th><th>202 误检</th><th>204 误检</th><th>22 误检</th><th>68 误检</th></tr>
+<tr><td>基线（负块 25%，无抖动）</td><td class="n">56 667</td><td class="n"><strong>0.6343</strong></td><td class="n">20.61%</td><td class="n">47.33%</td><td class="n">10.65%</td><td class="n">0.02%</td></tr>
+<tr><td>负块 50% + 抖动 0.2</td><td class="n">79 542</td><td class="n">0.5685</td><td class="n">19.10%</td><td class="n">50.04%</td><td class="n">9.76%</td><td class="n"><strong>0.00%</strong></td></tr>
+</table>
+<p>结果<strong>不支持"负样本不足"这个归因</strong>：负块翻倍后 202 / 22 只降了 1.5 和 0.9 个百分点，204 反而升到 50.04%，验证集 IoU 也从 0.634 掉到 0.569（抖动幅度偏大叠加只训 3 轮）。唯一实质改喑是 68.jpg 从 0.02% 降到完全干净——而它本来就可以用 3.3 的最小连通面积门槛消掉。</p>
+<p>因此结论修正为：<strong>成片误检不是采样比例问题，而是 RGB 外观歧义</strong>——0.3 m 尺度下大面积深色裸地/阴影与深水在 RGB 三个通道上几乎不可分，任何只在训练集里加负样本的做法都改不了这个信息缺失。真正的出路是引入额外信息或额外决策层：①加近红外波段算 NDWI（本数据仅 RGB，需换数据源）；②在分割器前加一个影像级"有无水体"门控（用整图统计或小分类器），3.3 已证明像素级后处理救不回来；③把 204 这类影像作为硬负样本做针对性挖掘。</p>
+
+<h2>3.7 扩展实验</h2>
+<p>主线之外又做了四组对照，目的都是回答同一个问题：<b>剩下的误差到底是模型能力不够，还是任务本身在这个数据上就不可分？</b>结论写在每组末尾。</p>
+
+<h3>3.7.1 传统指数基线（阈值取到最优的上限口径）</h3>
+<p>用三个常用的 RGB 水体指数逐图计算，再把每张图的阈值各自调到最优（相当于给出传统方法在这批数据上的<b>上限</b>），在 1/2 分辨率上评测：</p>
+<table>
+<tr><th>方法</th><th>逐图均值 IoU</th><th>聚合 IoU</th><th>精确率</th><th>召回率</th></tr>
+<tr><td>亮度指数 (R+G+B)/3，阈值搜索</td><td>0.3501</td><td>0.3512</td><td>0.3838</td><td>0.8050</td></tr>
+<tr><td>RGB 伪 NDWI (G−R)/(G+R)</td><td>0.2757</td><td>0.2718</td><td>0.2992</td><td>0.7481</td></tr>
+<tr><td>超绿指数 2G−R−B</td><td>0.2206</td><td>0.2029</td><td>0.2318</td><td>0.6195</td></tr>
+<tr><td>UNet（本文 3.2 节，全 25 张同口径）</td><td><b>0.5966</b></td><td>0.6924</td><td>0.7370</td><td>0.6564</td></tr>
+</table>
+<p class="note">前四列两两同口径（"逐图均值"对应报告主口径，"聚合"是按全部像素汇总，两者差异来自大水体影像的权重）。值得注意的不是 IoU 差了近一倍，而是<b>召回率</b>：亮度指数的 0.8050 明显高于 UNet 的 0.6564（仅在 21 张含水图上 UNet 的召回才是 0.7814）。也就是说，深度模型在这批数据上的收益几乎全部来自<b>精确率</b>——把裸土、阴影、屋顶这些"颜色像水但不是水"的地方排除掉；而"水在哪"这件事，传统指数其实已经答得不差。这条结论直接解释了 4.1 节的误检：<b>误检不是"看不见水"，而是"水之外的东西太像水"</b>。</p>
+
+<h3>3.7.2 影像级门控：先判断有没有水，再决定是否分割</h3>
+<p>思路很直接：训练一个小的二分类器，输入整张影像的低成本统计特征，输出"这张图有水吗"；判为无水就整图输出空掩膜，从源头消灭空图误检。特征两类共 10 维：</p>
+<ul>
+<li><b>模型统计（5 维）</b>：2048² 缩略图上 16 块粗推理得到的 p_mean、p_max、frac50、frac20、blob_frac；</li>
+<li><b>颜色统计（5 维）</b>：R/G/B 均值、标准差、饱和度。</li>
+</ul>
+<p>训练集为 train+val 全部 250 张（161 张含水、64 张无水，另有 25 张单块样本），分类器是手写的逻辑回归（标准化 + 梯度下降 3000 步），5 折交叉验证结果：</p>
+<table>
+<tr><th>特征集</th><th>准确率</th><th>平衡准确率</th><th>AUC</th></tr>
+<tr><td>全部 10 维</td><td>0.8400 ± 0.0603</td><td>0.8055</td><td>0.9096</td></tr>
+<tr><td>仅模型统计 5 维</td><td>0.8178 ± 0.0569</td><td>0.7655</td><td>0.8949</td></tr>
+<tr><td>仅颜色统计 5 维</td><td>0.7867 ± 0.0301</td><td>0.6850</td><td>0.8252</td></tr>
+</table>
+<p>交叉验证看着不错（AUC 0.91），但拿去判测试集那 4 张空图，门控给出的"有水概率"是：</p>
+<table>
+<tr><th>影像</th><th>真值水体</th><th>门控概率（模型统计）</th><th>门控概率（颜色统计）</th><th>结果</th></tr>
+<tr><td>202.jpg</td><td>0.00%</td><td>0.778</td><td>0.994</td><td>两版都判"有水" ✗</td></tr>
+<tr><td>204.jpg</td><td>0.00%</td><td>0.993</td><td>0.870</td><td>两版都判"有水" ✗</td></tr>
+<tr><td>22.jpg</td><td>0.00%</td><td>0.815</td><td>0.838</td><td>两版都判"有水" ✗</td></tr>
+<tr><td>68.jpg</td><td>0.00%</td><td>0.245</td><td>0.910</td><td>模型统计版抓住，颜色版漏掉</td></tr>
+</table>
+<p>更糟的是"仅颜色"门控在阈值 0.5 时会把 52.jpg（真值 47.6% 水体）判成无水，全 25 张的逐图均值 IoU 从 0.5965 掉到 <b>0.5020</b>（模型特征版 0.5712，全特征阈值 0.7 版 0.5454）。</p>
+<p class="note"><b>为什么失败</b>：①模型统计特征有<b>循环依赖</b>——"模型误检了"本身就是"这张图有水"的证据，门控学到的正是模型的错误；②换成纯颜色特征后，0.3 m 尺度下的裸土/阴影/湿地在颜色分布上与前 50% 水体影像严重重叠；③交叉验证 AUC 0.91 是"大多数图本来就好分"造成的假象，真正需要分开的 4 张恰好落在分布重叠区。<b>结论：影像级门控在这批数据上不可行，空图误检必须靠像素级判别（如 4.1 节的 NDWI 通道或更强负样本）来解决。</b></p>
+
+<h3>3.7.3 模型粗定位 + SAM2 描边（半自动标注尝试）</h3>
+<p>3.4.1 节发现 SAM2 在"给对位置"时描边能力接近有监督模型（IoU 0.7734），于是尝试把它当<b>精修器</b>：用有监督模型在块上的粗掩膜生成提示，看能否把粗掩膜修成精确边界。同一批 12 个含水验证块上，试了三种提示方式：</p>
+<table>
+<tr><th>方案</th><th>IoU</th><th>精确率</th><th>召回率</th><th>mF1</th></tr>
+<tr><td>UNet 粗掩膜（对照，不经过 SAM2）</td><td><b>0.5154</b></td><td>0.6400</td><td>0.7258</td><td>0.7831</td></tr>
+<tr><td>① 每连通域 1 个质心点 → SAM2</td><td>0.3802</td><td>0.4349</td><td>0.7513</td><td>0.6620</td></tr>
+<tr><td>② 每连通域 1 个质心点 + 2 个负点（模型判为非水且远离粗掩膜）</td><td>0.4031</td><td>0.4912</td><td>0.6920</td><td>0.6976</td></tr>
+<tr><td>③ 每连通域 1 个外接框 → SAM2</td><td>0.3730</td><td>0.4758</td><td>0.6331</td><td>0.6798</td></tr>
+</table>
+<p>三种方式都没能超过不经过 SAM2 的粗掩膜。两个典型失效：①里某块真值水体 49.6%，SAM2 输出 95.9%（点提示返回"包含该点的一整片区域"，把相邻湿草地、滩涂一起吞进来）；③里换成外接框后反方向出错，另一块真值 23.2%、SAM2 只给 6.7%（框太紧，SAM2 严格沿框内边缘收缩）。加负点能让 IoU 从 0.3802 回到 0.4031，说明"往哪个方向膨胀"确实可控，但离 0.5154 还差得远。</p>
+<p class="note"><b>结论</b>：SAM2 可以做半自动标注，但要求<b>标注者逐个目标交互</b>（每块水体单独框/点，加负点约束、必要时二次修正），而不是把粗掩膜自动转成提示一次性丢进去；自动提示的路子在这批数据上不如直接用粗掩膜。这一条与 3.4.1 的 oracle 0.7734 合起来说明：<b>SAM2 的能力没问题，缺的是"提示从哪来"</b>——而"提示从哪来"恰是有监督模型已经解决的问题。</p>
+
+<h3>3.7.4 滑窗参数扫描（重叠率真的需要吗）</h3>
+<p>3.2 节默认 tile 512 / stride 256（50% 重叠），是"保险起见"的经验值。为了验证这份保险值不值近 2 倍的推理时间，在测试集全部 25 张图上对比两种配置（其余设置完全相同，无 TTA）：</p>
+<table>
+<tr><th>tile × stride</th><th>重叠率</th><th>逐图均值 IoU</th><th>聚合 IoU</th><th>边界 IoU</th><th>耗时（秒/图）</th></tr>
+<tr><td>512 × 512</td><td>0%</td><td>0.5855</td><td>0.6830</td><td>0.6819</td><td><b>81.8</b></td></tr>
+<tr><td>512 × 256</td><td>50%</td><td><b>0.5966</b></td><td>0.6924</td><td>0.6912</td><td>145.1</td></tr>
+</table>
+<p class="note"><b>结论</b>：重叠确实有效，但只值 <b>+0.011 IoU</b>（相对提升约 1.9%），代价是 <b>1.77 倍</b>推理时间；不加重叠的 0.5855 已经接近完整结果，块边缘的拼接痕迹在整幅口径下影响有限（tile 内零填充 + 卷积感受野把边界效应限制在很窄的带内）。<b>实用建议：调参/验证时用 stride = tile 省一半时间，正式结果再上 50% 重叠。</b>另外 512×256 这一重跑得到 0.5966，与 3.2 节主结果完全一致，可作为推理流水线的自一致性检查。</p>
+
+<h3>3.7.5 伪 NDWI 作第 4 输入通道（改进优先级①的验证）</h3>
+<p>3.7.1 的结构性发现是：传统亮度指数的召回率（0.805）高于 UNet（0.656），说明"哪里有水"的信息在 RGB 里已经够用，深度模型的短板是<b>判别力</b>——把湿草地、滩涂、阴影判成水。据此提出改进假设：显式给模型一个与"颜色亮暗"解耦的光谱判别通道，应能压低精确率端的错误。做法是把伪 NDWI $(G-R)/(G+R)$ 线性映射到 $[-1,1]$、按通道均值 0.5 / 标准差 0.25 标准化后，作为第 4 个输入通道（首层卷积 3→4 通道，其余结构不变），训练集、增广、划分完全沿用 3.6。</p>
+<p>为避免"通道"与"学习率/训练轮数"混淆，另跑一组<b>同预算 RGB 对照</b>：两组都是 3 epoch、bs 8、lr 2×10⁻⁴、OneCycle、AMP、梯度裁剪 1.0、同一批 56 667 个训练块与官方验证集。</p>
+<table>
+<tr><th>实验</th><th>验证块 IoU</th><th>整幅 IoU</th><th>精确率</th><th>召回率</th><th>mF1</th><th>边界 IoU</th><th>4 张空图</th></tr>
+<tr><td>RGB（3 epoch 对照）</td><td><b>0.5151</b></td><td><b>0.5515</b></td><td><b>0.6566</b></td><td>0.6421</td><td>0.7863</td><td><b>0.5501</b></td><td>全部误检</td></tr>
+<tr><td>RGB + 伪 NDWI（4 通道）</td><td>0.5123</td><td>0.5485</td><td>0.6444</td><td><b>0.6750</b></td><td><b>0.7879</b></td><td>0.5457</td><td>全部误检</td></tr>
+<tr><td>参考：RGB（9 epoch 主模型）</td><td>0.6343</td><td>0.5966</td><td>0.7370</td><td>0.6564</td><td>0.8143</td><td>0.5962</td><td>全部误检</td></tr>
+</table>
+<p>两个结论都很干脆：①<b>4 通道没有收益</b>——整幅 IoU 0.5485 vs 0.5515（−0.003，噪声量级），精确率反而降 0.012，召回率升 0.033，属于典型的"更敢判水"而非"判得更准"；②<b>空图误检一张都没修好</b>（202/204/22/68 的 IoU 仍全为 0），而这正是该假设想要解决的问题。</p>
+<p class="note"><b>结论</b>：判别通道的缺失不是误检主因。结合 3.6（负块 25%→50% 无改善）与 3.7.2（影像级门控失效）可以判断：202/204/22/68 这四张的误检来自<b>水体与湿草、阴影、滩涂在 RGB 外观上本身重叠</b>，需要的是更强的外观模型（更长训练、更强骨干、或多时相/多光谱真实输入），而不是手工光谱通道或再加工预测。伪 NDWI 作为"便宜的先验"在文献里常被报告有效，但在这份数据 + 这个预算下没有复现。<br><b>工程副产品</b>：首次用 lr 3×10⁻⁴ 跑时第 2 个 epoch 出现 loss = NaN（AMP 溢出），此后给训练循环加了"非有限损失跳过该步 + 梯度裁剪 1.0"，并据此把这一组的 lr 定在 2×10⁻⁴；这段改动同时让后续所有训练更稳，故记录在此。</p>
+
+<h3>3.7.6 骨干对照：UNet vs SegFormer-B0（同预算 3 epoch）</h3>
+<p>3.1–3.7 的所有改动都发生在同一骨干与同一预算内，没回答"骨干是否才是瓶颈"。先做显存/步速标定（`runs/bench_arch.json`，512²、AMP、bs 8、含反向与优化器步）：</p>
+<table>
+<tr><th>模型</th><th>参数量</th><th>显存峰值</th><th>单步耗时</th><th>8 GB 上 bs 8</th></tr>
+<tr><td>UNet（base=32）</td><td>5.1 M</td><td>6.08 GB</td><td>0.253 s</td><td>可以</td></tr>
+<tr><td>SegFormer-B0（smp / mit_b0）</td><td>3.7 M</td><td><b>3.30 GB</b></td><td><b>0.132 s</b></td><td>可以</td></tr>
+<tr><td>DeepLabV3-ResNet50</td><td>42.0 M</td><td>4.94 GB</td><td>0.341 s</td><td>可以（此前判断为"不可行"是误判，见下）</td></tr>
+</table>
+<p>标定结果否定了此前"8 GB 装不下大骨干"的判断：三个模型都能在 bs 8 下跑，DeepLabV3 的显存只占 4.94 GB。早前那次"单 epoch &gt; 2.5 h"的观测主要来自磁盘随机读（56 667 个块的 DataLoader），不是显存。于是用与 3.7.5 完全相同的预算（3 epoch、bs 8、lr 2×10⁻⁴、同数据同增广）跑骨干对照：</p>
+<table>
+<tr><th>骨干</th><th>验证块 IoU（前 2000 块）</th><th>整幅 IoU（25 张）</th><th>精确率</th><th>召回率</th><th>训练耗时（3 epoch）</th></tr>
+<tr><td>UNet</td><td>0.5151</td><td><b>0.5515</b></td><td><b>0.6566</b></td><td>0.6421</td><td>约 92 min</td></tr>
+<tr><td>SegFormer-B0</td><td><b>0.6843</b></td><td>0.4270</td><td>0.6176</td><td>0.5036</td><td><b>47 min</b></td></tr>
+<tr><td>DeepLabV3-ResNet50</td><td>0.6932*</td><td>0.6007*†</td><td>0.6880*†</td><td>0.7134*†</td><td>* 云端 4090 / 12 epoch / bs 16（见 3.7.7）；† 整幅四列为 <b>val</b> 25 张，非 test</td></tr>
+</table>
+<p class="note"><b>DeepLabV3 为何本地没有训练结果</b>：标定（4.94 GB / 0.341 s 每步）说明它在 8 GB 上跑得动，但按标定折算单 epoch 约 55 min，3 epoch 训练加整幅评测需要 4 h 以上；本机时间预算已用于 SegFormer 对照与前面七组实验，因此改为在租来的 4090 上按 12 epoch / bs 16 跑（<code>remote/run_queue.sh</code> 的 A 项），结果见 3.7.7。中途曾与 SegFormer 评测并发（两个训练进程抢同一张 GPU），实测单 epoch 被拖到 100 min 以上，已终止并清理，这一现象本身也说明 8 GB 单卡不适合并行跑两次训练。</p>
+<p>SegFormer-B0 出现了本次实验最大的一处口径矛盾：<b>块级验证 0.6843（比 UNet 高 0.17），整幅却只有 0.4270（比 UNet 低 0.12）</b>，落差 0.26。为排除"推理流水线对这个模型有 bug"，取 12 个含水验证块，用块级直推与 `predict_full`（tile=512、stride=512）分别算指标，两者完全一致（IoU 均为 0.7451，P 0.9536 / R 0.7731），说明差异不在流水线。继续查验证子集：`--val-limit 2000` 取的是按文件名排序的前 2000 块，与全量 7 779 块分布明显不同——</p>
+<table>
+<tr><th>验证子集</th><th>块数</th><th>含水块占比</th><th>平均水体占比</th><th>纯空块占比</th></tr>
+<tr><td>前 2000 块（训练时的验证集）</td><td>2 000</td><td>31.4%</td><td>9.4%</td><td><b>54.5%</b></td></tr>
+<tr><td>全量验证集</td><td>7 779</td><td>43.8%</td><td>25.4%</td><td>43.0%</td></tr>
+</table>
+<p class="note"><b>结论</b>：①<b>块级验证数字不能用来给架构排序</b>——验证子集里 54.5% 是纯空块，块级 IoU 对这种"大量全负样本 + 少数水面"的构成非常敏感，SegFormer 在这类块上更保守；②按整幅口径，本次 3 epoch 同预算下 <b>UNet 仍然最好</b>；但这一结论在给足预算后被推翻（3.7.7：12 epoch / bs 16 下 SegFormer-B0 以 0.6296 反超），说明 3 epoch 对 Transformer 太短、两种预算下的排名不能互相代替；③这次对照顺带纠正了两个先前的错误判断：8 GB 显存不是架构对照的障碍，"验证 IoU 高 = 整幅好"也不成立。<br><b>方法论教训（写进复现说明）</b>：验证集必须随机抽样或全量，绝不能按文件名截断——这会静默改变类别比例。</p>
+
+<h3>3.7.7 云端 4090 上的三骨干对照（12 epoch / bs 16）</h3>
+<p>3.7.6 的对照只有 3 个 epoch，训练预算本身就是混杂因素。为把它排除，租单张 <strong>RTX 4090 24 GB</strong>，用<strong>同一份数据</strong>（56 667 训练块 / 7 779 验证块）与<strong>同一预算</strong>（12 epoch、bs 16、512²、lr 2×10⁻⁴、AMP）重跑三种骨干，再用同一份滑窗整幅评测（tile 512 / stride 256 / 无 TTA）。SegFormer 与 UNet 评的是 <b>test 25 张</b>；<b>DeepLabV3 的整幅评测命令实际指向 val 25 张</b>（<code>runs/deeplab512_bs16.eval.log</code>），下表用 † 标注、<b>不参与排序</b>（该 val 同时是选 <code>best.pt</code> 的集合，数值偏乐观）。租卡机已不可达、权重无法取回，<b>DeepLab 的 test 结果本次无法补跑</b>，表中只保留 val 参考：</p>
+<table>
+<tr><th>骨干</th><th>参数</th><th>单 epoch</th><th>验证块 IoU（best）</th><th>整幅 IoU</th><th>精确率</th><th>召回率</th><th>mF1</th><th>边界 IoU</th></tr>
+<tr><td>SegFormer-B0（bf16）</td><td>3.7 M</td><td><b>4.3 min</b></td><td><b>0.7528</b></td><td><b>0.6296</b></td><td><b>0.7343</b></td><td><b>0.7213</b></td><td><b>0.8284</b></td><td><b>0.6286</b></td></tr>
+<tr><td>DeepLabV3-R50（fp16）†</td><td>42.0 M</td><td>14.4 min</td><td>0.6932</td><td>0.6007</td><td>0.6880</td><td>0.7134</td><td>0.8136</td><td>0.5985</td></tr>
+<tr><td>UNet（base=32，本机 9 epoch / bs 8）</td><td>5.1 M</td><td>30–58 min</td><td>0.6343</td><td>0.5966</td><td>0.7370</td><td>0.6564</td><td>0.8143</td><td>0.5962</td></tr>
+<tr><td>UNet（续训 +6 epoch，bs 12，seed 2026）</td><td>5.1 M</td><td>20.8 min</td><td>0.6592</td><td>0.6103</td><td><b>0.7536</b></td><td>0.6584</td><td>0.8206</td><td>0.6099</td></tr>
+<tr><td>UNet（续训 +8 epoch，bs 12，seed 2027）</td><td>5.1 M</td><td>10.5 min</td><td>0.6753</td><td>0.5966</td><td>0.7289</td><td>0.6485</td><td>0.8106</td><td>0.5962</td></tr>
+<tr><td>UNet 256² 多尺度（16 epoch / bs 32，bf16）</td><td>5.1 M</td><td>9.4 min</td><td>0.3978</td><td>0.5747</td><td>0.7100</td><td>0.6645</td><td>0.8040</td><td>0.5741</td></tr>
+</table>
+<p class="note"><b>结论</b>：①给足预算后 <b>SegFormer-B0 的 test 整幅 IoU 最高（0.6296），比最好的一次 UNet（续训后 0.6103）高 0.019</b>，而每 epoch 只要 4.3 min（UNet 续训的 1/5）；但与 UNet 的配对差 95% CI [−0.011, +0.050] 跨 0，只能算点估计领先（误差棒见下段）。<b>DeepLabV3 的 0.6007† 是 val 集且参与了选模，不能与 test 行比较，本次不参与排序。</b>3.7.6 里"Transformer 没跑赢 UNet"只是 3 epoch / bs 8 的短预算假象，此处修正该结论；②块级验证排序（0.7528 &gt; 0.6932 &gt; 0.6592/0.6753）与 test 上的 SegFormer/UNet 排序一致，说明 3.7.6 的口径矛盾主要来自<strong>训练不足</strong>；DeepLab 因整幅口径不同不参与该比较，短预算下块级指标确实会给出错误排序；③UNet 续训确实还有收益（0.5966 → 0.6103），但幅度（+0.014）已经小于种子波动（见下段），且每 epoch 开销是 SegFormer 的 5 倍，<b>性价比不如换骨干</b>；④<strong>256² 多尺度没兑现"治细河道"的预期</strong>：fp16 那轮因 GradScaler 溢出保护跳过 lr_scheduler 推进、学习率卡在峰值 1.92×10⁻³ 未 anneal，整幅只有 0.5607；改 bf16 公平复跑后验证 IoU 从 0.2390 升到 0.3978、整幅 <b>0.5747</b>（P 0.7100 / R 0.6645 / BIoU 0.5741），仍比 512² 低 0.02–0.04，122.jpg 也没改善 → 在已选定的切块尺度上重采样不带来新信息。</p>
+<p><b>种子噪声有多大</b>：从同一个 9-epoch 权重续训，只换随机种子（seed 2026 跑 6 轮得 0.6103，seed 2027 跑 8 轮得 0.5966），整幅差 <b>0.014</b>。这给全文所有小差距定了一个误差棒：TTA +0.002、滑窗重叠 +0.011、阈值/最小面积 +0.011 都落在种子噪声以内，不能当作真实增益；SegFormer 对 UNet 的 +0.019 也只算边缘显著，要下定论需要多种子复验——但它"每 epoch 4.3 min"的算力效率优势是明确的。</p>
+
+<h3>3.7.8 推理滑窗尺度：更大的块看到更多上下文</h3>
+<p>3.7.7 的主结果统一用 512² 块推理。训练块固定为 512²，推理时是否也该用 512²？用<strong>同一个 SegFormer-B0 权重</strong>（不改参数、不做 TTA），只改推理滑窗的块尺寸与步长（步长始终取块的一半），在 25 张测试图上重算：</p>
+<table>
+<tr><th>推理块 / 步长</th><th>每块像素</th><th>整幅 IoU</th><th>精确率</th><th>召回率</th><th>mF1</th><th>边界 IoU</th></tr>
+<tr><td>512 / 256（主结果）</td><td>0.26 M</td><td>0.6296</td><td>0.7343</td><td>0.7213</td><td>0.8284</td><td>0.6286</td></tr>
+<tr><td>768 / 384</td><td>0.59 M</td><td>0.6372</td><td>0.7421</td><td>0.7214</td><td>0.8321</td><td>0.6363</td></tr>
+<tr><td><b>1024 / 512</b></td><td>1.05 M</td><td><b>0.6419</b></td><td><b>0.7486</b></td><td>0.7192</td><td><b>0.8349</b></td><td><b>0.6411</b></td></tr>
+<tr><td>1536 / 768</td><td>2.36 M</td><td>0.6464</td><td>0.7594</td><td>0.7144</td><td>0.8368</td><td>0.6456</td></tr>
+</table>
+<p>四种配置覆盖的总像素基本相同（约 6.5×10⁸）；块越大单图延迟越高（本机 5070：1024 约 42 min / 25 张，1536 约 60 min），差别主要在每块看到的上下文多少。</p>
+<p class="note"><b>结论</b>：①IoU、精确率、mF1、边界 IoU <b>随推理块尺寸单调上升</b>，1024² 比 512² 高 0.012（召回率基本不变，说明增益来自少误检而非多检出）；②这是<strong>同一权重的逐图配对比较</strong>：1024 相对 512 的配对差 95% CI 为 [+0.0002, +0.0244]（15/25 张上升、6 张下降、4 张空图持平），配对检验显著；1536 点估计更高（0.6464，16 升 / 5 降），但相对 512 的 CI [−0.0060, +0.0395]、相对 1024 的 CI [−0.0080, +0.0169] 都跨 0——它在难图上大涨（119 +0.208、110 +0.110），却在易图回退（121 −0.080、06 −0.060），因此不宣称优于 1024；种子波动 0.014 来自独立训练的整幅结果，不能用它否定同一权重下的配对差；③机制上合理——训练块 512² 限制了模型见过的邻域，推理时给更大块等于让它多看一圈，对大片水体与长条形河道都有利；④代价只是显存与单图延迟略增，不需要重训，是本次所有免费改进里唯一稳定为正的一项（对比 TTA +0.002、滑窗重叠 +0.011、后处理 +0.011）。</p>
+<p><b>换一个骨干复核</b>：用本机 UNet（`runs/unet512_stage2/best.pt`，无 TTA）重复 512→1024，25 张均值 <b>0.5966 → 0.6088</b>，配对差 <b>+0.0122</b>，95% CI <b>[+0.0039, +0.0205]</b>（16 升 / 5 降，21 张含水体 0.7103 → 0.7248）。增益最大的是 119 +0.057、232 +0.056、18 +0.049、122 +0.046，回退都在 0.015 以内。UNet 的 CI 下界比 SegFormer 更稳（0.0039 vs 0.0002），说明“推理块大于训练块”不是 Transformer 特例；本机 9 epoch UNet 加上这一步后已接近云端 12 epoch 的 0.6103，相当于用推理换回了一部分训练预算。另测把 stride 也放到 1024（无重叠）：同样 6 张难例均值 0.3417 → 0.3350（−0.007，119 −0.043、232 −0.030），所以 <b>1024 下仍保留 tile/2 重叠</b>，不能把 512 的 “stride=tile” 结论直接外推。</p>
+
+<h2>4 失败分析</h2>
+
+<h3>4.1 纯陆地影像的成片误检（4/25）</h3>
+<p>4 张无水影像全部被判出一定面积水体：202 误检 20.61%、204 误检 47.33%、22 误检 10.65%、68 误检 0.02%（占整幅面积）。这 4 张按 IoU=0 计入，把"全 25 张"的均值从 0.710 拉到 0.597。根因不是负样本数量（3.6 已用实验排除），而是 <strong>RGB 外观歧义</strong>：深色屋顶、阴影、裸土、浓密植被在 0.3 m 尺度上与水体三个通道几乎同色；204 那种"大面积深色裸地"几乎必然误判，且它在加了负样本之后反而更差。3.3 已证明去碎块与调阈值都救不回来（误检是成片的），可行的改法是加影像级"有无水体"门控，或引入 NDWI 等光谱信息。<b>注意</b>：本项目的 IoU 实现把空图的 0/0 记为 0，因此即使门控把 4 张空图全部正确判空，25 张逐图均值也不会上升（204 仍记 0）；门控的收益应看假阳面积（如 204 的 47.3% → 0），而不是这个均值。这也解释了 3.7.2 中门控实验为何在 IoU 上永远只能持平或下降。同理，推理 tile 从 512 提到 1024/1536 也没有改变空图误检：204 的预测水体面积 56.0% → 55.9% → 58.2%。</p>
+
+<h3>4.2 细河道与浅色水体（122.jpg）</h3>
+<p>122.jpg 的 IoU 仅 0.1248（Precision 0.9993、Recall 0.1249），模型几乎不预测水体，属于典型欠检。该图水体为浅黄/灰白的干涸河床，宽度 10–30 像素（3–9 m），在 512² 块中占比极低，Dice 项被稀释，网络倾向输出全背景。同理 18.jpg（0.5390）、84.jpg（0.5075）都是"水色偏离训练分布"的情况。改进方向：256² 更高分辨率切块保留细结构、损失里对小目标加权、或引入 NDWI/色度指数作为第 4 通道输入。</p>
+
+<h3>4.3 边界精度</h3>
+<p>整幅 BIoU（0.5962）与 IoU（0.5966）几乎相同，说明误差以区域级为主；对已检出的水体，5 像素（1.5 m）带内边界基本可靠。若要进一步提升岸线精度，应加边界感知损失或高清细化分支，而不是继续堆 TTA——3.2 已显示 TTA 收益可以忽略。</p>
+
+<h2>5 结论</h2>
+<ul>
+<li>在 8 GB 显存的单卡笔记本上，用 UNet + 切块/滑窗流水线即可完成 1.64 亿像素影像的水体提取：测试集全 25 张 IoU <strong>0.5966</strong>（推理 tile 提到 1024 时为 <strong>0.6088</strong>），含水体 21 张均值 <strong>0.7103</strong>、中位数 0.7823、最佳单图 0.9643。</li>
+<li>工程瓶颈是<strong>数据 I/O</strong>而非模型：5.6 万训练块、每 epoch 17 GB 随机读取让单 epoch 在 32–76 min 间波动；滑窗推理约 2 min/张（无 TTA）。</li>
+<li>滑窗重叠 + TTA 的边际收益很低（+0.002 IoU / 4 倍时间），阈值与最小面积调节同样几乎无效（±0.01），<strong>后处理修不了系统性误检</strong>。</li>
+<li>多模态大模型零样本（CLIP）只有 IoU 0.167，SAM2 自找点也只有 0.161，<strong>都不能替代有监督分割</strong>；但 SAM2 一旦给定提示点就到 IoU 0.773（上界），说明它的描边能力接近有监督模型，瓶颈在"哪里是水"——这使它很适合做半自动标注/后处理精修工具。</li>
+<li>把负块从 25% 提到 50% 并加颜色抖动后，204 的误检反而从 47.3% 升到 50.0%，<strong>纯陆地误检的主因是 RGB 外观歧义而不是采样比例</strong>。</li>
+<li>三组扩展实验都指向同一件事——<strong>残余误差的来源是"判别力"而非"后处理能力"</strong>：传统指数（亮度 IoU 0.351）召回率 0.805 甚至高于 UNet 的 0.781，说明模型的价值全在精确率；影像级门控（交叉验证 AUC 0.91）在真正要判的 4 张空图上全部失效，还可能误杀真水体（IoU 0.5965 → 0.5020）；用模型质心提示 SAM2 描边反而把 IoU 从 0.5154 拉到 0.3802。凡是"不改变像素级判别依据"的技巧都没有收益。</li>
+<li>滑窗重叠是不必要的保险：无重叠与 50% 重叠的 IoU 差异在 0.01 以内，耗时却差一倍以上，<strong>默认 stride = tile 即可</strong>。</li>
+<li><b>手工先验通道无效。</b>伪 NDWI 作第 4 输入通道在同预算下与 RGB 打平（整幅 0.5485 vs 0.5515），空图误检无一修复；结合负块比例与门控也无效，可判定这四张空图的误检是外观歧义问题，只能靠更强外观模型或真实多光谱/多时相数据解决，而不是后处理、采样或手工指数。</li>
+<li><b>骨干替换要看训练预算。</b>3 个 epoch 的短预算下 UNet 整幅 0.5515 好于 SegFormer-B0 的 0.4270；把预算拉到 12 epoch 后 SegFormer-B0 反超到 <b>0.6296</b>（UNet 续训后 0.6103；DeepLabV3 的 0.6007 是 val 集，不参与排序），每 epoch 只要 4.3 min。所以"块级验证 0.68 而整幅 0.43"是训练不足的表现，不是块级指标天生不可用；但短预算下它确实会给出错误排序，验证集更不能按文件名截断。同时要记住误差棒：只换种子就能让整幅结果浮动 0.014，<b>独立训练</b>的模型间差异小于这个数就不要写进结论；同一权重的配对推理比较另算（见 3.7.8）。</li>
+<li>后续工作按性价比排序：①真实多光谱/多时相数据（影像只有 R/G/B，伪 NDWI 已证伪，这是唯一能真正分开裸土与水体的信息）②更大骨干与更大输入（12 epoch 的 SegFormer-B0 已是最好的一档，可继续上 B2/B5 与 768² 输入）③逐目标 box + 负点的 SAM2 半自动标注（省标注成本，oracle 上界 0.773）④256² 多尺度已单独验证无效（bf16 公平复跑整幅 0.5747，低于 512² 的 0.5966–0.6103，122.jpg 无改善），需与更强骨干/多尺度推理组合才值得再试。</li>
+<li><b>推理块可以大于训练块。</b>同一份 SegFormer-B0 权重只把推理 tile 从 512 提到 1024，整幅 IoU 0.6296 → <b>0.6419</b>（25 张配对差 95% CI [+0.0002, +0.0244]，15 张上升）；UNet 同样 0.5966 → <b>0.6088</b>（CI [+0.0039, +0.0205]），说明这是跨骨干的推理效应。不重训、不加 TTA；收益来自更大上下文，而 0.75/1.0/1.25 多尺度缩放反而下降。这是本次唯一统计显著的免费改进；1536 点估计 0.6464 更高，但配对 CI 跨 0（难图 +0.2 与易图 −0.08 相抵），不作为更好配置。</li>
+</ul>
+
+<h2>6 交付物与复现</h2>
+<table>
+<tr><th>文件</th><th>作用</th></tr>
+<tr><td><code>src/data.py</code></td><td>大幅面读写、配对、切块（负块采样）、<code>TileDataset</code></td></tr>
+<tr><td><code>src/models.py</code></td><td>UNet / DeepLabV3 / SegFormer 工厂，Dice 与组合损失</td></tr>
+<tr><td><code>src/metrics.py</code></td><td>IoU/Dice/P/R/mF1 与边界 IoU（膨胀 5 px）</td></tr>
+<tr><td><code>src/train.py</code></td><td>训练：AMP、OneCycle、按源影像分组划分、<code>--init</code> 热启动</td></tr>
+<tr><td><code>src/infer_full.py</code></td><td>滑窗整幅推理 + TTA + 批量化/多尺度（<code>--batch/--scales</code>）</td></tr>
+<tr><td><code>scripts/make_tiles.py</code></td><td>切块落盘（图像 jpg q95 + 掩膜 png）</td></tr>
+<tr><td><code>scripts/check_dataset.py</code></td><td>数据体检：配对、尺寸、掩膜取值、水体占比</td></tr>
+<tr><td><code>scripts/eval_full.py</code></td><td>整幅评测（CSV + <code>--save-prob</code> 存概率图）</td></tr>
+<tr><td><code>scripts/postprocess.py</code></td><td>阈值 × 最小连通面积消融（离线，不重跑推理）</td></tr>
+<tr><td><code>scripts/sweep_thresh.py</code></td><td>块级阈值扫描</td></tr>
+<tr><td><code>scripts/zero_shot_clip.py</code></td><td>CLIP 零样本对照</td></tr>
+<tr><td><code>scripts/zero_shot_sam2.py</code></td><td>SAM2 提示式分割（oracle 点上界 / 网格点 + CLIP 自动提示）</td></tr>
+<tr><td><code>scripts/zero_shot_sam2.py</code> 的 <code>--mode pred</code></td><td>模型粗定位 → SAM2 描边（3.7.3 节消融）</td></tr>
+<tr><td><code>scripts/baseline_index.py</code></td><td>传统 RGB 指数基线与滑窗参数扫描（3.7.1 / 3.7.4 节）</td></tr>
+<tr><td><code>scripts/gate.py</code></td><td>影像级门控：特征提取、逻辑回归、5 折交叉验证、整幅评测（3.7.2 节）</td></tr>
+<tr><td><code>src/train.py --bands rgb_ndwi</code></td><td>伪 NDWI 第 4 通道（3.7.5 节；<code>--bands</code> 与 <code>--jitter</code> 一起由 ckpt 的 <code>args</code> 自动恢复推理配置）</td></tr>
+<tr><td><code>scripts/make_figures.py</code></td><td>报告用图（样例对比、训练曲线、整幅误差）</td></tr>
+<tr><td><code>smoke_test.py</code></td><td>合成数据端到端自检（切块→训练→推理→指标断言）</td></tr>
+<tr><td><code>remote/</code></td><td>租用大显存机的离线包：Linux cp311 wheel（含 torch cu128）、预下权重、<code>setup.sh</code>、<code>run_queue.sh</code>、<code>check_wheels.py</code></td></tr>
+</table>
+<pre>环境：Windows 11 · RTX 5070 Laptop 8 GB (sm_120) · PyTorch 2.11.0+cu128 · Python 3.11
+数据：GLH-water → C:\baidunetdiskdownload\GLH-water\{train,val,test}\{img,label}
+
+# 1) 数据体检 + 切块
+python -m scripts.check_dataset --images ...\train\img --masks ...\train\label
+python -m scripts.make_tiles --split train --tile 512 --stride 512 --neg-keep 0.25
+
+# 2) 训练（第一段 3 epoch，再热启动续 6 epoch）
+python -m src.train --tiles data/tiles/train --val-tiles data/tiles/val \
+    --model unet --epochs 3 --bs 8 --lr 3e-4 --out runs/unet512
+python -m src.train --tiles data/tiles/train --val-tiles data/tiles/val --model unet \
+    --epochs 6 --lr 2e-4 --init runs/unet512/best.pt --out runs/unet512_stage2
+
+# 3) 整幅评测（顺带存概率图）
+python -m scripts.eval_full --weights runs/unet512_stage2/best.pt \
+    --images ...\test\img --masks ...\test\label \
+    --out runs/unet512_stage2/eval_test_notta --tile 512 --stride 256 --tta none --save-prob
+
+# 4) 消融与出图
+python -m scripts.postprocess --prob runs/unet512_stage2/eval_test_notta/prob \
+    --masks ...\test\label --threshes 0.3,0.4,0.5,0.6,0.7 --min-areas 0,1000,5000
+python -m scripts.make_figures --prob runs/unet512_stage2/eval_test_notta/prob \
+    --images ...\test\img --masks ...\test\label --logs "第一段=runs/unet512/log.csv" "第二段=runs/unet512_stage2/log.csv"
+
+# 5) 改进对照（3.6）：负块 50% + 颜色抖动 0.2，从基线热启动再训 3 轮
+python -m scripts.make_tiles --split train --tile 512 --stride 512 --neg-keep 0.5 --out data/tiles_neg50
+python -m src.train --tiles data/tiles_neg50/train --val-tiles data/tiles/val --model unet \
+    --epochs 3 --bs 8 --lr 2e-4 --jitter 0.2 --init runs/unet512_stage2/best.pt --out runs/unet512_neg50
+python -m scripts.eval_full --weights runs/unet512_neg50/best.pt --images ...\test\img \
+    --masks ...\test\label --out runs/unet512_neg50/eval_empty --tta none --only 202,204,22,68
+
+# 5b) 伪 NDWI 通道与同预算 RGB 对照（3.7.5 节）
+python -m src.train --tiles data/tiles/train --val-tiles data/tiles/val     --model unet --bands rgb_ndwi --epochs 3 --bs 8 --lr 2e-4 --out runs/unet512_ndwi
+python -m src.train --tiles data/tiles/train --val-tiles data/tiles/val     --model unet --bands rgb --epochs 3 --bs 8 --lr 2e-4 --out runs/unet512_rgb3
+
+# 6) 多模态零样本（.venv-mm：CPU/GPU torch + transformers）
+HF_ENDPOINT=https://hf-mirror.com python -m scripts.zero_shot_sam2 \
+    --tiles data/tiles/val --mode grid --limit 12 --grid 6     # 全零样本
+HF_ENDPOINT=https://hf-mirror.com python -m scripts.zero_shot_sam2 \
+    --tiles data/tiles/val --mode oracle --limit 12            # 上界估计</pre>
+<div class="note"><b>已知限制：</b>①权重以 <code>torch.load</code> 加载，是本地自训练文件；②12800² 推理时整幅概率缓冲约 1.3 GB 内存，机器内存需 ≥ 8 GB；③架构对照已完成：8 GB 本机做 3 epoch 短预算对照（3.7.6），24 GB 4090 做 12 epoch / bs 16 对照（3.7.7，含三个骨干与 256² 多尺度）；租卡侧仍有上限——UNet 512² 在 bs 16 下第 7 轮 OOM（22 GB），实际按 bs 12 跑，整次租用 20 h 内只能覆盖有限组实验；④CLIP 对照在 512² 验证块上做，与整幅口径不同；⑤训练仅 9 个 epoch，验证 IoU 在第 5 epoch 见顶（0.6343）后回落到 0.601，判断该配置已接近平台上界，但更大骨干与更大有效批仍可能抬高上限；⑥3.6 的改进对照只续训 3 轮且抖动 0.2 偏大，不能当作"50% 负块方案已验证无效"的最终结论，但它足以说明误检的主因不在采样比例；⑦3.7.2 的门控与 3.7.3 的 SAM2 精修只在测试集 25 张（其中 4 张空图）与 12 个验证块上评测，样本量小，结论方向可信但数值不宜当精确估计。⑧3.7.5 的两组只训练 3 个 epoch（受单卡时间限制），与 9 epoch 主模型不可直接比大小，故该节结论只用于同预算对照。</div>
+
+</body>
+</html>

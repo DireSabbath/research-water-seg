@@ -1,0 +1,4 @@
+# 多模态零样本对照用的独立环境（脚本 scripts/zero_shot_clip.py）
+ultralytics==8.4.215
+transformers==5.23.0
+# HF 下载需镜像：export HF_ENDPOINT=https://hf-mirror.com

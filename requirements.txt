@@ -1,0 +1,7 @@
+numpy==2.4.6
+opencv-python-headless==5.1.0.95
+pillow==13.0.0
+tqdm==4.70.1
+matplotlib==3.11.2
+# torch / torchvision 不在此文件：按 CUDA 版本单独装，见 README
+# 可选：segmentation-models-pytorch（SegFormer 分支）

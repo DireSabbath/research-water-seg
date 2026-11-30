@@ -1,0 +1,11 @@
+﻿.venv/
+.venv-mm/
+__pycache__/
+tmp/
+runs/
+data/
+pred/
+remote/
+*.pt
+*.zip
+
