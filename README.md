@@ -1,5 +1,7 @@
 # rs-water-seg — 大幅面遥感影像水体语义分割
 
+> [English](README.en.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [Español](README.es.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [日本語](README.ja.md) | [Português](README.pt.md) | [한국어](README.ko.md) | [العربية](README.ar.md) | [Русский](README.ru.md) | [Italiano](README.it.md)
+
 综合实习④：在 GLH-water（250 张 12800×12800 @0.3 m，约 409.6 亿像素标注）上做水体语义分割，
 并附一个"多模态大模型零样本能否替代有监督分割"的对照实验。
 
